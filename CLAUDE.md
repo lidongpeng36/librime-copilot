@@ -426,6 +426,72 @@ site uses, and `test/caret_witness_test.cc` pins the whole set -- including the
 keys that must NOT clear it, since the witness exists for exactly the next
 keystroke after a commit.
 
+### The tmux source reads the input region, not the row
+
+Reported 2026-10-21: typing `网络` at the start of a Claude Code composer,
+then `hvfu`, put 回复 first instead of 恢复. Rime's order was right; the model
+promoted 回复 at margin 1.11. It had been handed `❯ 网络` -- the tmux source
+read the caret's row from column 0, prompt included. With `网络` alone the
+model prefers 恢复 by 1.56 nats. `❯` is not in the 8,536-token vocabulary, so
+it reaches the model as three byte-fallback tokens (`E2 9D AF`, two of them
+shared with `❤`), and any symbol, emoji or `@` in front of short text lifts
+回复/评论/转发 by 1.5-3.5 nats, consistently across contexts. codex's `›` does
+the same, by less: 0.79 after normalisation, under the 1.0 margin, which is the
+whole of why the report named one app and not the other.
+
+**This is not a measurable accuracy lever, and it was not built as one.**
+Prepending `❯ ` to all 10,665 evalset segments moves top-1 by +22 / -18
+(p=0.64), flat at every context length; live, promotions from tmux rows read
+to their start are accepted at the same rate as everyone else's (66% vs 67%
+below margin 2). The register shift is real but rarely flips a candidate. It is
+built because the scorer should read what the user typed -- Decision 2 of the
+2026-08-23 surrounding-context design, whose tmux half had never been
+implemented -- and because the cases it does flip are this visible.
+
+`ExtractContext` (`tmux_source_util.h`) now finds where the user's text starts
+in two layers, and reports `kFull` when either finds it (tmux never could
+before):
+
+- **Style first** (`InputRegionStart`): walk left from the caret-left cell
+  while the SGR style matches; the first differing cell ends the region. This
+  is the design's style test, and it is what handles prompts no character rule
+  could: powerlevel10k's holds a path and a branch name.
+- **Then a marker shape** (`RowMarkerEnd`), only when styles show no boundary
+  and only at the start of a logical line: 1-3 marker characters, blanks,
+  repeated, with content after the last group. Markers are whole Unicode
+  blocks (`IsMarkerChar`: punctuation, arrows, dingbats, emoji, private use),
+  never a glyph list. It exists because **Claude Code draws `❯` grey only
+  while Claude is busy, and in the default colour while the user types** -- so
+  the style layer finds nothing at exactly the moment it is needed. The first
+  build of this was verified against a capture taken while Claude was running
+  tools, which is how it shipped not working for the app it was written for.
+
+Three things are load-bearing:
+
+- **Both layers only remove from the left and never empty `before`.** The
+  caret-left character, which is all `NeedSpaceBefore` reads, cannot change,
+  and a bare `❯ ` is kept rather than stripped to `""` -- AutoSpacer reads an
+  empty `before` as "no screen evidence" and answers from history instead
+  (`ResolveBoundaryBefore`). `TmuxInputRegion.TheCharacterLeftOfTheCaretNeverChanges`
+  pins it.
+- **A full-width row of only symbols and blanks is a border, not a wrap**
+  (`IsBorderRow`). Claude Code draws a pane-wide `────` directly above its
+  composer; the wrap test (`row above fills the pane`) read it as wrapped text,
+  decided the composer row was a continuation, and skipped the marker layer.
+  That was the second build, and it too looked correct in every unit test that
+  did not include the row above.
+- **Misreads shorten the context, never corrupt it.** Multi-coloured text of
+  the user's own (a highlighted command name) stops at its colour change; a
+  row of their own that starts with a Markdown `- ` loses the marker. A prompt
+  that holds letters and no colour (`user@host % `) matches neither layer and
+  leaks in as it always did. Run over 7,924 real rows of this machine's panes
+  and scrollback, the marker layer changed 65, all command output with a
+  symbol prefix (`🍺  claude was successfully upgraded!`).
+
+**`before_depth` and `trunc` for `src: tmux` change meaning on 2026-10-21**:
+depth now counts the input region, and `full` appears. A tmux distribution
+spanning that date mixes two quantities.
+
 ### AutoSpacer's commits and Rime's user dictionary
 
 AutoSpacer emits its own commits (`engine_->CommitText()`), so for a long time

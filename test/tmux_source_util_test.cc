@@ -2,6 +2,11 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
 using namespace rime::tmux_detail;
 
 namespace {
@@ -653,8 +658,8 @@ TEST(TmuxSourceUtil, TruncationByScreenWhenRowIsShorterThanAsked) {
 
 // A region ending exactly on the budget is kByScreen for tmux, not kByConfig
 // and not kFull: what ended it is the start of the row, which is a screen
-// limit. kFull stays unreachable for tmux until step (c) teaches it where the
-// user's own text begins.
+// limit. kFull needs a visible start of the user's own text, which an
+// unstyled row does not have -- see TmuxInputRegion below.
 TEST(TmuxSourceUtil, TruncationExactFitIsByScreen) {
   rime::tmux_detail::Snapshot snap;
   snap.pane_width = 80;
@@ -764,4 +769,253 @@ TEST(TmuxParse, SocketPathKeepsEmbeddedPipes) {
   auto snap = rime::tmux_detail::ParseTmuxOutput(raw);
   ASSERT_TRUE(snap.has_value());
   EXPECT_EQ(snap->socket_path, "/tmp/a|b/default");
+}
+
+// ---------------------------------------------------------------------------
+// The input region: where the user's own text starts on the caret's row.
+//
+// The rows below are real `capture-pane -p -e` output, captured 2026-10-21 on
+// the machine that reported the bug, with the typed text substituted in.
+// Claude Code drew its prompt into the scoring context (`❯ 网络`), and the
+// scorer -- which has never seen a prompt and reads `❯` as three byte-fallback
+// tokens -- promoted 回复 over 恢复 at margin 1.11; with `网络` alone it
+// prefers 恢复 by 1.56 nats.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Claude Code: `❯` and the no-break space after it are both grey (246); what
+// the user types is drawn in the default colour.
+const std::string kClaudeCodeRow =
+    "\x1b[38;5;246m\xE2\x9D\xAF\xC2\xA0\x1b[39m"
+    "\xE7\xBD\x91\xE7\xBB\x9C";  // 网络; caret at column 6
+// codex: `›` is bold with no background; the composer -- the space after the
+// marker included -- has a background colour.
+const std::string kCodexComposerRow =
+    "\x1b[1m\xE2\x80\xBA\x1b[0m\x1b[48;2;57;59;64m "
+    "\xE7\xBD\x91\xE7\xBB\x9C";  // 网络; caret at column 6
+// powerlevel10k, one line: the Apple and home icons are private-use glyphs, the
+// first of them drawn before any SGR; `~` and `❯` are coloured, the typed text
+// is not.
+const std::string kP10kRow =
+    "\xEF\x85\xB9 \x1b[38;5;31m\xEF\x80\x95 \x1b[1m\x1b[38;5;39m~\x1b[0m\x1b[38;5;31m "
+    "\x1b[38;5;76m\xE2\x9D\xAF\x1b[39m "
+    "\xE7\xBD\x91\xE7\xBB\x9C";  // 网络; caret at column 12
+
+// `cursor_x` -1 puts the caret right after the row's last character.
+std::optional<Context> ContextOf(const std::string& row, int cursor_x, int prefix_chars = 64) {
+  if (cursor_x < 0) cursor_x = DisplayWidthOf(SplitStyledRow(row, false).plain);
+  auto snap =
+      ParseTmuxOutput("CLI|1\nFOC|1\nCUR|%0|" + std::to_string(cursor_x) + "|0|80\n" + row + "\n");
+  if (!snap) return std::nullopt;
+  return ExtractContext(*snap, prefix_chars);
+}
+
+}  // namespace
+
+TEST(TmuxInputRegion, ClaudeCodePromptIsLeftOut) {
+  auto ctx = ContextOf(kClaudeCodeRow, 6);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "\xE7\xBD\x91\xE7\xBB\x9C");
+  EXPECT_EQ(ctx->before_depth, 2);
+  // The start of the user's own text is what ended `before`, not the row.
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kFull);
+}
+
+TEST(TmuxInputRegion, CodexMarkerIsLeftOutAndTheComposerBlankKept) {
+  // The blank after `›` is drawn as part of the composer, so it is region.
+  // It is deliberately not trimmed: a region of just " " must stay " ", or
+  // AutoSpacer reads "" as "no screen evidence" and falls back to history.
+  auto ctx = ContextOf(kCodexComposerRow, 6);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, " \xE7\xBD\x91\xE7\xBB\x9C");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kFull);
+}
+
+TEST(TmuxInputRegion, PowerlevelPromptWithPathAndIconsIsLeftOut) {
+  // The prompt holds letters (`~`, a path, a branch), so no rule about which
+  // characters a prompt is made of could find its end. Its colour does.
+  auto ctx = ContextOf(kP10kRow, 12);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, " \xE7\xBD\x91\xE7\xBB\x9C");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kFull);
+}
+
+TEST(TmuxInputRegion, AnEmptyComposerKeepsTodaysAnswer) {
+  // Caret right after Claude Code's prompt: the caret-left cell IS the prompt,
+  // so the walk finds no boundary and reaches the row start. Nothing changes
+  // for AutoSpacer, which sees the same trailing blank as before.
+  auto ctx = ContextOf("\x1b[38;5;246m\xE2\x9D\xAF\xC2\xA0\x1b[39m", 2);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "\xE2\x9D\xAF ");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kByScreen);
+}
+
+TEST(TmuxInputRegion, APromptDrawnLikeTheTextFallsToTheMarkerRule) {
+  // PS1='$ ' with no colour: styles show no boundary, so the walk reaches the
+  // row start and RowMarkerEnd decides instead (see TmuxRowMarker below).
+  auto ctx = ContextOf("$ \xE7\xBD\x91\xE7\xBB\x9C", 6);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "\xE7\xBD\x91\xE7\xBB\x9C");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kFull);
+}
+
+TEST(TmuxInputRegion, MultiColouredOwnTextShortensRatherThanCorrupts) {
+  // zsh-syntax-highlighting colours the command name. The walk stops there and
+  // loses `brew` -- the safe direction: fewer characters, none of them chrome.
+  auto ctx = ContextOf("\x1b[32mbrew\x1b[39m update \xE7\xBD\x91\xE7\xBB\x9C", 16);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, " update \xE7\xBD\x91\xE7\xBB\x9C");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kFull);
+}
+
+TEST(TmuxInputRegion, TheCharacterLeftOfTheCaretNeverChanges) {
+  // AutoSpacer decides on the last character of `before`. Stripping only ever
+  // removes from the left, so every spacing decision is unaffected.
+  for (const auto& [row, col] : std::vector<std::pair<std::string, int>>{
+           {kClaudeCodeRow, 6}, {kCodexComposerRow, 6}, {kP10kRow, 12}}) {
+    auto ctx = ContextOf(row, col, 1);
+    ASSERT_TRUE(ctx.has_value());
+    EXPECT_EQ(ctx->before, "\xE7\xBB\x9C");
+  }
+}
+
+TEST(TmuxInputRegion, ARegionLongerThanAskedIsCutByConfig) {
+  auto ctx = ContextOf(kClaudeCodeRow, 6, 1);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before_depth, 1);
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kByConfig);
+}
+
+TEST(TmuxInputRegion, AWrappedRowAboveIsWalkedWithItsOwnStyles) {
+  // Caret at column 0 of a continuation row: `before` is the whole row above,
+  // so the walk must read that row's styles, not the caret row's.
+  Snapshot snap;
+  snap.cursor_x = 0;
+  snap.cursor_y = 1;
+  snap.pane_width = 4;
+  snap.rows = {"> ab", "cd"};
+  snap.above_row_styles = std::vector<CellStyle>(4, CellStyle{});
+  snap.above_row_styles[0].fg = CellStyle::kIndexed | 246;
+  snap.above_row_styles[1].fg = CellStyle::kIndexed | 246;
+  auto ctx = ExtractContext(snap, 64);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "ab");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kFull);
+}
+
+// ---------------------------------------------------------------------------
+// The fallback: a marker at the row start, when styles show no boundary.
+//
+// Measured on the same machine, same day: while Claude Code's composer is
+// ACTIVE its `❯` is drawn in the default colour -- grey only while Claude is
+// busy -- so the style walk finds nothing exactly when the user is typing.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Claude Code, composer active, as captured while typing 网络.
+const std::string kClaudeCodeActiveRow =
+    "\x1b[39m\xE2\x9D\xAF\xC2\xA0"
+    "\xE7\xBD\x91\xE7\xBB\x9C";  // 网络; caret at column 6
+
+}  // namespace
+
+TEST(TmuxRowMarker, ActiveClaudeCodePromptIsLeftOut) {
+  auto ctx = ContextOf(kClaudeCodeActiveRow, 6);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "\xE7\xBD\x91\xE7\xBB\x9C");
+  EXPECT_EQ(ctx->before_depth, 2);
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kFull);
+}
+
+TEST(TmuxRowMarker, AsciiPromptMarkersAreLeftOut) {
+  for (const std::string marker : {"$", ">", "%", "#", "-", "->", "\xE2\x9E\x9C" /* ➜ */}) {
+    auto ctx = ContextOf(marker + " \xE7\xBD\x91\xE7\xBB\x9C", -1);
+    ASSERT_TRUE(ctx.has_value()) << marker;
+    EXPECT_EQ(ctx->before, "\xE7\xBD\x91\xE7\xBB\x9C") << marker;
+    EXPECT_EQ(ctx->truncation, rime::Truncation::kFull) << marker;
+  }
+}
+
+TEST(TmuxRowMarker, AnUncolouredPowerlevelPromptIsLeftOutGroupByGroup) {
+  // Icons are private-use, `~` is ASCII punctuation, `❯` a dingbat: three
+  // marker groups, each followed by a blank.
+  auto ctx = ContextOf("\xEF\x85\xB9 ~ \xE2\x9D\xAF \xE7\xBD\x91\xE7\xBB\x9C", -1);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "\xE7\xBD\x91\xE7\xBB\x9C");
+}
+
+TEST(TmuxRowMarker, AMarkerWithNothingAfterItIsKept) {
+  // An empty composer. Stripping would leave "", which AutoSpacer reads as "no
+  // screen evidence" and answers from history instead -- so the row stays.
+  auto ctx = ContextOf("\x1b[39m\xE2\x9D\xAF\xC2\xA0", 2);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "\xE2\x9D\xAF ");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kByScreen);
+}
+
+TEST(TmuxRowMarker, APromptWithLettersInItIsKept) {
+  // Not a marker shape, so it leaks in exactly as before. Recorded rather than
+  // fixed: telling `user@host %` from the user's own text needs more than the
+  // row.
+  auto ctx = ContextOf("me@mac % \xE7\xBD\x91\xE7\xBB\x9C", -1);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "me@mac % \xE7\xBD\x91\xE7\xBB\x9C");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kByScreen);
+}
+
+TEST(TmuxRowMarker, TextThatStartsTheRowIsKept) {
+  for (const std::string row : {"\xE7\xBD\x91\xE7\xBB\x9C \xE6\x81\xA2\xE5\xA4\x8D",  // 网络 恢复
+                                "1. \xE7\xBD\x91\xE7\xBB\x9C",              // a numbered list
+                                "\xE2\x80\x94\xE7\xBD\x91\xE7\xBB\x9C"}) {  // —网络, no blank
+    auto ctx = ContextOf(row, -1);
+    ASSERT_TRUE(ctx.has_value()) << row;
+    EXPECT_EQ(ctx->before, row) << row;
+  }
+}
+
+TEST(TmuxRowMarker, FourMarkerCharactersAreNotAPrompt) {
+  auto ctx = ContextOf("---- \xE7\xBD\x91\xE7\xBB\x9C", -1);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "---- \xE7\xBD\x91\xE7\xBB\x9C");
+}
+
+TEST(TmuxRowMarker, AContinuationRowHasNoPromptToStrip) {
+  // The row above fills the pane, so the caret row continues a wrapped line:
+  // its first cell is the middle of the user's text, not a prompt.
+  Snapshot snap;
+  snap.cursor_x = 4;
+  snap.cursor_y = 1;
+  snap.pane_width = 4;
+  snap.rows = {"abcd", "- xy"};
+  auto ctx = ExtractContext(snap, 64);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "- xy");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kByScreen);
+}
+
+TEST(TmuxRowMarker, TheCharacterLeftOfTheCaretNeverChanges) {
+  auto ctx = ContextOf(kClaudeCodeActiveRow, 6, 1);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "\xE7\xBB\x9C");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kByConfig);
+}
+
+TEST(TmuxRowMarker, AFullWidthRuleAboveIsABorderNotAWrap) {
+  // Claude Code draws a pane-wide `────` directly above its composer. It fills
+  // the row exactly, as wrapped text would, but holds no text at all -- and
+  // reading it as a wrap is what kept `❯ 网络` in the scorer's context after
+  // the marker rule shipped (live, 2026-10-21 16:06).
+  Snapshot snap;
+  snap.cursor_x = 6;
+  snap.cursor_y = 1;
+  snap.pane_width = 6;
+  snap.rows = {
+      "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80",  // ──────
+      "\xE2\x9D\xAF\xC2\xA0\xE7\xBD\x91\xE7\xBB\x9C"};                             // ❯ 网络
+  auto ctx = ExtractContext(snap, 64);
+  ASSERT_TRUE(ctx.has_value());
+  EXPECT_EQ(ctx->before, "\xE7\xBD\x91\xE7\xBB\x9C");
+  EXPECT_EQ(ctx->truncation, rime::Truncation::kFull);
 }

@@ -6,6 +6,7 @@
 // without a tmux server, the same split `auto_spacer_util.h` uses.
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -394,6 +395,12 @@ inline bool IsDeEmphasized(const CellStyle& caret, const CellStyle& left) {
   return caret.fg != left.fg && IsMutedColor(caret.fg);
 }
 
+// The blanks other than U+0020 that prompts and composers draw.
+inline bool IsExoticBlank(uint32_t cp) {
+  return cp == 0x00A0 || cp == 0x202F || cp == 0x2007 || (cp >= 0x2000 && cp <= 0x200A) ||
+         cp == 0x3000;
+}
+
 // Prompt themes pad with exotic blanks (powerlevel10k uses U+00A0). They are
 // blanks to the eye, so they must be blanks to the spacing rules too.
 inline std::string NormalizeBlanks(const std::string& s) {
@@ -403,13 +410,88 @@ inline std::string NormalizeBlanks(const std::string& s) {
     size_t len = auto_spacer_detail::Utf8SequenceLength(static_cast<unsigned char>(s[i]));
     if (len == 0 || i + len > s.size()) break;
     const std::string ch = s.substr(i, len);
-    const uint32_t cp = auto_spacer_detail::Utf8ToCodepoint(ch);
-    const bool blank = cp == 0x00A0 || cp == 0x202F || cp == 0x2007 ||
-                       (cp >= 0x2000 && cp <= 0x200A) || cp == 0x3000;
-    out += blank ? " " : ch;
+    out += IsExoticBlank(auto_spacer_detail::Utf8ToCodepoint(ch)) ? " " : ch;
     i += len;
   }
   return out;
+}
+
+// A character a prompt marker is drawn with: punctuation, arrows, operators,
+// box drawing, geometric shapes, dingbats, emoji, and the private-use planes
+// Nerd Font icons live in. Whole Unicode blocks, not a list of glyphs -- a
+// list is what the next theme falls through. Letters, digits and Han are
+// never markers, which is what keeps `1. ` and `user@host % ` out.
+inline bool IsMarkerChar(uint32_t cp) {
+  if (cp < 0x80) return cp > 0x20 && cp < 0x7F && !std::isalnum(static_cast<int>(cp));
+  return (cp >= 0x00A1 && cp <= 0x00BF) || cp == 0x00D7 || cp == 0x00F7 ||
+         (cp >= 0x2010 && cp <= 0x2027) ||    // general punctuation: dashes, quotes, bullets
+         (cp >= 0x2030 && cp <= 0x205E) ||    // per mille .. `›` and the rest of the block
+         (cp >= 0x2190 && cp <= 0x23FF) ||    // arrows, mathematical operators, technical
+         (cp >= 0x2500 && cp <= 0x27BF) ||    // box drawing .. dingbats (`❯`, `➜`, `✔`)
+         (cp >= 0x27F0 && cp <= 0x2BFF) ||    // supplemental arrows, misc symbols and arrows
+         (cp >= 0xE000 && cp <= 0xF8FF) ||    // BMP private use (Nerd Font, powerline)
+         (cp >= 0xFE00 && cp <= 0xFE0F) ||    // variation selectors (`✔︎`)
+         (cp >= 0x1F000 && cp <= 0x1FAFF) ||  // emoji and pictographs
+         cp >= 0xF0000;                       // supplementary private use (Nerd Font)
+}
+
+// A row drawn only with marker characters and blanks: a rule or a box edge,
+// which no line of text wraps into.
+inline bool IsBorderRow(const std::string& row) {
+  size_t i = 0;
+  while (i < row.size()) {
+    const size_t len = auto_spacer_detail::Utf8SequenceLength(static_cast<unsigned char>(row[i]));
+    if (len == 0 || i + len > row.size()) return false;
+    const uint32_t cp = auto_spacer_detail::Utf8ToCodepoint(row.substr(i, len));
+    if (!(cp == ' ' || IsExoticBlank(cp) || IsMarkerChar(cp))) return false;
+    i += len;
+  }
+  return true;
+}
+
+// Byte offset where the text after a prompt marker starts, or npos.
+//
+// The fallback for a row InputRegionStart found no boundary in, because the
+// prompt is drawn exactly like the text: Claude Code's `❯` is grey only while
+// Claude is busy, and default-coloured while the user types. The shape is
+// 1-3 marker characters, then blanks, repeated -- `❯ `, `$ `, `➜  `, an
+// uncoloured `<icon> ~ ❯ ` -- and something after the last group, so the
+// answer is never empty: a bare `❯ ` stays, or AutoSpacer would read "" as "no
+// screen evidence" and answer from history. Only ever applied at the start of
+// a logical line (the caller checks), and like InputRegionStart it only
+// removes from the left.
+//
+// What it gets wrong, and why that is cheap: the user's own row starting with
+// a Markdown `- ` or `> ` loses the marker, which carries nothing the scorer
+// can read as language. A prompt holding letters (`user@host % `) is not this
+// shape and leaks in as it always did.
+inline size_t RowMarkerEnd(const std::string& before) {
+  constexpr int kMaxMarkerChars = 3;
+  size_t i = 0;
+  size_t content = std::string::npos;
+  while (i < before.size()) {
+    int markers = 0;
+    size_t j = i;
+    uint32_t cp = 0;
+    size_t len = 0;
+    auto next = [&](size_t at) {
+      len = auto_spacer_detail::Utf8SequenceLength(static_cast<unsigned char>(before[at]));
+      if (len == 0 || at + len > before.size()) return false;
+      cp = auto_spacer_detail::Utf8ToCodepoint(before.substr(at, len));
+      return true;
+    };
+    while (j < before.size() && next(j) && IsMarkerChar(cp)) {
+      if (!(cp >= 0xFE00 && cp <= 0xFE0F)) ++markers;
+      j += len;
+    }
+    if (markers == 0 || markers > kMaxMarkerChars) break;
+    size_t k = j;
+    while (k < before.size() && next(k) && (cp == ' ' || IsExoticBlank(cp))) k += len;
+    if (k == j || k >= before.size()) break;  // no blank, or nothing after it
+    content = k;
+    i = k;
+  }
+  return content;
 }
 
 // `#{focus-events}` renders as tmux's boolean format ("1"/"0"), but
@@ -573,6 +655,53 @@ inline ClientVerdict JudgeClients(const std::vector<long long>& activity, bool f
   return ClientVerdict::kAccept;
 }
 
+// Byte offset in `before` where the user's own text starts, or npos when the
+// row gives no sign of where that is.
+//
+// The input region is the run of cells drawn like the one left of the caret:
+// walk left while the style matches, stop at the first cell that differs. A
+// prompt, a composer marker, a TUI border is drawn unlike the text typed after
+// it -- codex's `›` bold, powerlevel10k's segments coloured, Claude Code's `❯`
+// grey while Claude is busy -- and that, not what the prompt is made of, is
+// what finds its end:
+// powerlevel10k's holds a path and a branch name, so no rule about which
+// characters a prompt contains could. The scorer is what needs this. It has
+// never seen a prompt, and `❯ 网络` alone was enough to flip 恢复 to 回复.
+//
+// Both failure modes shorten the context rather than corrupt it. A prompt
+// drawn exactly like the text -- an uncoloured `PS1='$ '`, and Claude Code's
+// `❯` while the user types -- finds no boundary and returns npos, which
+// leaves the row to RowMarkerEnd. Text that is itself multi-coloured (a
+// highlighted command name) stops at its own colour change and loses the
+// characters left of it.
+//
+// Only ever removes from the left, so the character beside the caret --
+// everything AutoSpacer decides on -- is never affected, and `before` never
+// becomes empty. `styles` holds one entry per character of the row `before`
+// was sliced from; characters past it (the blanks SliceBeforeColumn
+// materialises past a trimmed row end) decode as the default, as in
+// StyleAtColumn.
+inline size_t InputRegionStart(const std::string& before, const std::vector<CellStyle>& styles) {
+  std::vector<size_t> offsets;
+  size_t i = 0;
+  while (i < before.size()) {
+    const size_t len =
+        auto_spacer_detail::Utf8SequenceLength(static_cast<unsigned char>(before[i]));
+    if (len == 0 || i + len > before.size()) break;
+    offsets.push_back(i);
+    i += len;
+  }
+  if (offsets.empty()) return std::string::npos;
+  auto style_of = [&styles](size_t index) {
+    return index < styles.size() ? styles[index] : CellStyle{};
+  };
+  const CellStyle region = style_of(offsets.size() - 1);
+  for (size_t k = offsets.size() - 1; k-- > 0;) {
+    if (style_of(k) != region) return offsets[k + 1];
+  }
+  return std::string::npos;
+}
+
 inline std::optional<Context> ExtractContext(const Snapshot& snap, int prefix_chars) {
   if (snap.cursor_y < 0 || snap.cursor_y >= static_cast<int>(snap.rows.size())) {
     return std::nullopt;
@@ -599,6 +728,10 @@ inline std::optional<Context> ExtractContext(const Snapshot& snap, int prefix_ch
   // together -- on a wrapped line both come from the row above.
   bool has_left_cell = false;
   CellStyle left_style;
+  // The styles of the row `before` is sliced from, for InputRegionStart, and
+  // that row's index, for whether its first cell starts a logical line.
+  const std::vector<CellStyle>* before_styles = &snap.caret_row_styles;
+  int before_row = snap.cursor_y;
   if (snap.cursor_x == 0) {
     // Column 0 is either a fresh line or the continuation of a wrapped one.
     // Only a row above that fills the pane exactly is a wrap; treating a short
@@ -607,6 +740,8 @@ inline std::optional<Context> ExtractContext(const Snapshot& snap, int prefix_ch
       const std::string& prev = snap.rows[snap.cursor_y - 1];
       if (DisplayWidthOf(prev) == snap.pane_width) {
         before = prev;
+        before_styles = &snap.above_row_styles;
+        before_row = snap.cursor_y - 1;
         has_left_cell = true;
         left_style = StyleAtColumn(prev, snap.above_row_styles, snap.pane_width - 1);
       }
@@ -616,6 +751,18 @@ inline std::optional<Context> ExtractContext(const Snapshot& snap, int prefix_ch
     has_left_cell = true;
     left_style = StyleAtColumn(row, snap.caret_row_styles, snap.cursor_x - 1);
   }
+  size_t region_start = InputRegionStart(before, *before_styles);
+  // A prompt sits at the start of a logical line. A row whose row above fills
+  // the pane is a wrap continuation, and its first cell is the middle of text
+  // -- unless that row holds no text at all: Claude Code draws a pane-wide
+  // `────` right above its composer, and reading it as a wrap kept `❯ 网络`
+  // in the scorer's context.
+  const bool starts_line = before_row == 0 ||
+                           DisplayWidthOf(snap.rows[before_row - 1]) != snap.pane_width ||
+                           IsBorderRow(snap.rows[before_row - 1]);
+  if (region_start == std::string::npos && starts_line) region_start = RowMarkerEnd(before);
+  const bool region_found = region_start != std::string::npos;
+  if (region_found) before = before.substr(region_start);
 
   // What is drawn right of the caret is only the user's text if it continues
   // the run the caret sits at the end of. A TUI's own ghost text -- codex's
@@ -637,11 +784,12 @@ inline std::optional<Context> ExtractContext(const Snapshot& snap, int prefix_ch
   const int available = ::copilot::CharCount(before);
   ctx.before = NormalizeBlanks(TailChars(before, prefix_chars));
   ctx.before_depth = ::copilot::CharCount(ctx.before);
-  // tmux never reports kFull in this step: it has no idea where the user's own
-  // text starts, so the only thing that ever ends `before` other than the
-  // budget is the beginning of the row -- a screen limit, not the end of an
-  // input region. Step (c)'s style test is what makes kFull reachable here.
-  ctx.truncation = (available > prefix_chars) ? Truncation::kByConfig : Truncation::kByScreen;
+  // kFull only when InputRegionStart saw where the user's own text starts.
+  // Without that, what ended `before` is the beginning of the row -- a screen
+  // limit, not the end of an input region.
+  ctx.truncation = (available > prefix_chars) ? Truncation::kByConfig
+                   : region_found             ? Truncation::kFull
+                                              : Truncation::kByScreen;
   ctx.after = after_continues_before ? NormalizeBlanks(auto_spacer_detail::GetFirstUtf8Char(
                                            SliceAfterColumn(row, snap.cursor_x)))
                                      : "";
