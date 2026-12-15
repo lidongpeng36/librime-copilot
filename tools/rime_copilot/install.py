@@ -40,6 +40,12 @@ _EXTRA_PAYLOAD: "tuple[str, ...]" = ()
 # otherwise quietly launder drift into a new "source of truth".
 _CHECKOUT_MARKER = "test"
 
+# What a release tarball's tools/ carries instead of test/ and .git:
+# tools/release/package.sh writes it, and apply_install never copies it, so an
+# installed copy still cannot pass for a source. It names the commit the
+# release was built from, which is what the manifest's source_commit means.
+RELEASE_MARKER = "RELEASE.json"
+
 
 @dataclass(frozen=True)
 class Installed:
@@ -77,7 +83,19 @@ def is_source_checkout(source_root: Path) -> bool:
     that directory is exactly what gets installed. `test/` is never
     installed, so its presence is the signal.
     """
-    return (source_root / PACKAGE).is_dir() and (source_root / _CHECKOUT_MARKER).is_dir()
+    return (source_root / PACKAGE).is_dir() and (
+        (source_root / _CHECKOUT_MARKER).is_dir() or (source_root / RELEASE_MARKER).is_file())
+
+
+def release_commit(source_root: Path) -> "str | None":
+    """The commit a release tree was built from, or None for anything else --
+    including a marker that does not parse, which must not stop an install."""
+    try:
+        raw = json.loads((source_root / RELEASE_MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    commit = raw.get("commit") if isinstance(raw, dict) else None
+    return commit if isinstance(commit, str) and commit else None
 
 
 def _rewrite_shebang(source: Path, interpreter: str) -> bytes:

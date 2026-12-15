@@ -112,6 +112,43 @@ cmake --build build
   (`endpoint_spec.lua`, `verify_spec.lua`) moved with it to `rime-copilot-clients` and run
   there — this repo has no Lua tests of its own any more.
 
+### Releases: what the prebuilt dylib is, and the two ways a local build is not one
+
+`.github/workflows/release.yml` publishes `librime-copilot-<tag>-macOS-arm64.tar.gz`
+on a `v*` tag; a manual run builds the same thing as a workflow artifact only.
+All of it lives in `tools/release/` -- `build.sh` (fetch + build + `copilot_test`),
+`package.sh` (assemble, fix rpaths, re-sign, archive), `verify.sh` (the checks),
+`install.sh` (shipped inside the archive) -- so a local run reproduces CI.
+
+The pins, each of which a local build gets wrong by default:
+
+- **librime 1.16.0 with its own release's `rime-deps-a251145-macOS-universal`
+  bundle (sha256-checked).** Squirrel 1.1.2's `librime.1.dylib` reports
+  `current version 1.16.0`; same tag plus same deps is the ABI contract.
+  `install.sh` reads that version off Squirrel and refuses a different
+  major.minor.
+- **`CMAKE_OSX_DEPLOYMENT_TARGET=26.0`.** Unset, the toolchain stamps the
+  build host's version: the dylib deployed on 2026-12-15 said `minos 27.0` and
+  would not load on macOS 26.
+- **`GGML_NATIVE=OFF`.** The local tree compiles ggml with
+  `-mcpu=native+dotprod+i8mm+nosve+sme`; SME is M4-only and i8mm is M2+, so a
+  release built that way dies with SIGILL on older chips the first time the
+  CPU path runs. OFF leaves clang's arm64 macOS baseline (apple-m1).
+  `package.sh` refuses a tree whose `CMakeCache.txt` does not say OFF, because
+  nothing in the finished binary says reliably which flags it was built with.
+- **The tools' LC_RPATH.** `build_copilot`/`dump_copilot` carry absolute
+  build-tree rpaths; `package.sh` replaces them with Squirrel's `Frameworks/`
+  and re-signs ad hoc (arm64 will not run what `install_name_tool` left
+  unsigned). The plugin gets no rpath at all: Squirrel's own resolves
+  `@rpath/librime.1.dylib`.
+
+`verify.sh` also `dlopen`s the plugin against the built librime. With
+chained fixups every symbol binds at load, so this is what catches a symbol
+Squirrel's librime does not export. A release's `tools/RELEASE.json` is what
+lets `rime-copilot install` accept a tree with no `test/` and no `.git`
+(`install.RELEASE_MARKER`); `apply_install` never copies it, so an installed
+copy still cannot pass for a source.
+
 ### macOS vs Linux
 
 `src/imk_client.mm` (Objective-C++, IMK integration for surrounding text) is compiled

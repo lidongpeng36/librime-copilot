@@ -1,0 +1,77 @@
+name: Release
+
+# A tag push `v*` builds, verifies and publishes a GitHub Release. A manual run
+# builds and verifies the same thing and keeps it as a workflow artifact only,
+# which is how to check a change to tools/release/ before tagging.
+#
+# Everything that matters is in tools/release/{build,package,verify}.sh, so a
+# local run of those reproduces this job; this file only provides the machine.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos-arm64:
+    # Apple Silicon, Xcode 26: the SDK has to know macOS 26 for
+    # CMAKE_OSX_DEPLOYMENT_TARGET=26.0 to mean anything.
+    runs-on: macos-26
+    env:
+      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('0.0.0-dev.{0}', github.run_number) }}
+      WORK: ${{ github.workspace }}/work
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: copilot
+
+      - name: Install build tools
+        run: brew install ninja
+
+      # librime's dependency bundle and Boost headers are pinned by version in
+      # build.sh, so they only change when that file does. llama.cpp is
+      # fetched into the build tree and rebuilt every time on purpose: a
+      # cached build directory would carry flags from an older build.sh.
+      - name: Cache librime dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            work/librime
+            !work/librime/build
+            !work/librime/plugins/copilot
+          key: librime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('copilot/tools/release/build.sh') }}
+
+      - name: Build and test
+        run: copilot/tools/release/build.sh "$WORK"
+
+      - name: Package and verify
+        run: copilot/tools/release/package.sh "$WORK/librime" "$VERSION" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: librime-copilot-${{ env.VERSION }}-macOS-arm64
+          path: dist/*.tar.gz*
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          [[ "$VERSION" == *-* ]] && prerelease=(--prerelease)
+          cat > notes.md <<EOF
+          Apple Silicon, macOS 26.0 or later, for Squirrel bundling librime 1.16.x.
+
+          \`\`\`sh
+          shasum -a 256 -c librime-copilot-$VERSION-macOS-arm64.tar.gz.sha256
+          tar -xzf librime-copilot-$VERSION-macOS-arm64.tar.gz
+          cd librime-copilot-$VERSION-macOS-arm64 && ./install.sh
+          killall Squirrel
+          \`\`\`
+          EOF
+          gh release create "$VERSION" dist/*.tar.gz dist/*.sha256 \
+            -R "$GITHUB_REPOSITORY" --verify-tag --title "librime-copilot $VERSION" \
+            --notes-file notes.md --generate-notes "${prerelease[@]}"

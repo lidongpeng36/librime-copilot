@@ -1832,7 +1832,7 @@ def cmd_install(args) -> int:
     if args.dry_run:
         return 0
 
-    commit = _git_commit(source_root)
+    commit = _git_commit(source_root) or install.release_commit(source_root)
     # Pinned explicitly rather than left to apply_install's own default, so
     # one value drives the entry point's shebang and the dependency check
     # alike -- and so `--python` has somewhere to reach (see install.py's

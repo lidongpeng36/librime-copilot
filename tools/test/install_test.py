@@ -112,6 +112,36 @@ class IsSourceCheckout(InstallFixture):
         self.assertFalse(I.is_source_checkout(empty))
 
 
+class ReleaseSource(InstallFixture):
+    """A release tarball's tools/ is a source too: no test/, no .git, but a
+    RELEASE.json the packager wrote. It must install, and record the commit the
+    release was built from."""
+
+    def make_release(self):
+        shutil.rmtree(self.source_root / "test")
+        _write(self.source_root / I.RELEASE_MARKER,
+               '{"version": "v0.1.0", "commit": "deadbeef"}\n')
+
+    def test_a_release_tree_qualifies(self):
+        self.make_release()
+        self.assertTrue(I.is_source_checkout(self.source_root))
+        self.assertEqual(I.release_commit(self.source_root), "deadbeef")
+
+    def test_an_install_from_a_release_still_cannot_be_reinstalled_from(self):
+        self.make_release()
+        self.install()
+        self.assertFalse((self.dest / I.RELEASE_MARKER).exists())
+        self.assertFalse(I.is_source_checkout(self.dest))
+
+    def test_a_checkout_has_no_release_commit(self):
+        self.assertIsNone(I.release_commit(self.source_root))
+
+    def test_an_unreadable_marker_is_no_commit_rather_than_a_crash(self):
+        self.make_release()
+        (self.source_root / I.RELEASE_MARKER).write_text("{not json", encoding="utf-8")
+        self.assertIsNone(I.release_commit(self.source_root))
+
+
 class ApplyInstallRefusesLaundering(InstallFixture):
     def test_apply_install_refuses_a_source_that_is_not_a_checkout(self):
         not_a_checkout = self.dest  # install target, not yet installed: no test/, no rime_copilot/

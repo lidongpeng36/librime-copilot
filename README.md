@@ -10,6 +10,36 @@ librime plugin. Copilot next word prediction with LLM support.
 - **Auto Spacer** - Automatically add spaces between Chinese and English/numbers
 - **IME Bridge** - Control `ascii_mode` via IPC from external editors (Neovim, Obsidian, VS Code)
 
+## Installing a release
+
+[Releases](https://github.com/lidongpeng36/librime-copilot/releases) ship a
+prebuilt plugin for **Apple Silicon, macOS 26.0 or later**. It is built
+against librime 1.16.0, which is what Squirrel 1.1.x bundles; the installer
+checks Squirrel's librime and refuses a mismatch.
+
+```sh
+shasum -a 256 -c librime-copilot-<version>-macOS-arm64.tar.gz.sha256
+tar -xzf librime-copilot-<version>-macOS-arm64.tar.gz
+cd librime-copilot-<version>-macOS-arm64
+./install.sh --dry-run    # what it would do
+./install.sh              # plugin into Squirrel (sudo); CLI + build_copilot into ~/Library/Rime/private/bin
+killall Squirrel          # the copied plugin reaches no running process until this
+```
+
+The archive holds the plugin, `build_copilot`/`dump_copilot` (they load
+Squirrel's own `librime.1.dylib`), and the `rime-copilot` CLI. The schema
+still has to name the plugin's components (see [Configuration](#configuration)),
+and the CLI's Python dependencies come from `tools/requirements.txt`.
+
+Releases are built by `.github/workflows/release.yml` on a `v*` tag, which
+runs `tools/release/build.sh` and `tools/release/package.sh`. Both run locally
+too, with the same result:
+
+```sh
+tools/release/build.sh ~/tmp/release-work
+tools/release/package.sh ~/tmp/release-work/librime v0.0.0-local dist
+```
+
 ## Building the db
 
 `tools/rime-copilot build` turns Rime dictionaries into the prediction db. It
