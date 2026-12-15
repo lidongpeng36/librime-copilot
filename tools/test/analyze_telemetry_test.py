@@ -1412,6 +1412,132 @@ class WordHeadPriorV10(unittest.TestCase):
         self.assertEqual(db.execute("SELECT SUM(COALESCE(retyped, 0)) FROM ev").fetchone()[0], 0)
 
 
+class WordHeadPriorV11(unittest.TestCase):
+    """v11: the prior may not create a promotion; `prior_vetoed` says when it
+    would have."""
+
+    stats = QualityV9.stats
+    event = QualityV9.event
+    load_raw = QualityV9.load_raw
+
+    def vetoed(self, i, ts, sel, sel_idx):
+        # Without the prior nothing is promoted; with it 课 would have been.
+        return self.event(record_id=f"fixture-M:e:{200 + i}", ts=ts, input="ke", sel=sel,
+            sel_idx=sel_idx, top=["可", "课", "科"], sample_every=1, llm_skip="none",
+            llm={"skip": "margin", "incumbent": "可", "best": "课", "margin": 1.65,
+                 "n_scored": 3, "dropped": [], "prior_delta": 1.15, "prior_changed": False,
+                 "prior_vetoed": True, "best_noprior": ""})
+
+    def test_a_veto_is_loaded_and_filed_as_the_priors_decline(self):
+        db, skipped = self.load_raw([self.vetoed(1, "2026-12-16T12:00:00+0800", "可", 0)])
+        self.assertEqual(skipped, 0)
+        row = db.execute("SELECT llm_prior_vetoed, decline_kind FROM ev").fetchone()
+        self.assertEqual(tuple(row), (1, "prior"))
+
+    def test_the_section_scores_the_veto(self):
+        rows = [
+            self.vetoed(1, "2026-12-16T12:00:00+0800", "可", 0),   # kept head: veto right
+            self.vetoed(2, "2026-12-16T12:10:00+0800", "课", 1),   # took vetoed pick: wrong
+            self.vetoed(3, "2026-12-16T12:20:00+0800", "科", 2),   # other
+        ]
+        db, _ = self.load_raw(rows)
+        analyze.mark_retypes(db)
+        r = analyze.wordhead_prior_split(db)
+        self.assertEqual((r["vetoed_right"], r["vetoed_wrong"], r["vetoed_other"]), (1, 1, 1))
+        # Not double-counted as blocked: the no-prior call promoted nothing.
+        self.assertEqual(r["blocked_right"] + r["blocked_wrong"] + r["blocked_other"], 0)
+
+    def test_a_kept_head_retyped_to_the_vetoed_pick_is_the_veto_wrong(self):
+        kept = self.vetoed(1, "2026-12-16T12:00:00+0800", "可", 0)
+        retype = self.vetoed(2, "2026-12-16T12:00:05+0800", "课", 1)
+        db, _ = self.load_raw([kept, retype])
+        analyze.mark_retypes(db)
+        r = analyze.wordhead_prior_split(db)
+        self.assertEqual((r["vetoed_right"], r["vetoed_wrong"]), (0, 2))
+
+    def test_a_veto_counts_as_fully_recorded(self):
+        db, _ = self.load_raw([self.vetoed(1, "2026-12-16T12:00:00+0800", "可", 0)])
+        self.assertEqual(
+            db.execute(f"SELECT COUNT(*) FROM ev WHERE {analyze.FULLY_RECORDED_SQL}").fetchone()[0],
+            1)
+
+
+class UserDictContamination(unittest.TestCase):
+    """A committed promotion teaches the user dictionary: the next time the same
+    code comes up, the promoted text can be Rime's own head. When the user then
+    reaches past it, that miss is a cost of the promotion no paired table sees."""
+
+    event = QualityV9.event
+    load_raw = QualityV9.load_raw
+    stats = QualityV9.stats
+
+    def promo(self, i, ts, sel, sel_idx):
+        return self.event(record_id=f"fixture-M:e:{300 + i}", ts=ts, input="vi", sel=sel,
+            sel_idx=sel_idx, top=["知", "只"], sample_every=1, llm_skip="none",
+            llm={"skip": "none", "text": "知", "incumbent": "只", "best": "知",
+                 "margin": 3.46, "n_scored": 2, "dropped": []})
+
+    def later(self, i, ts, top, sel, sel_idx, **kw):
+        return self.event(record_id=f"fixture-M:e:{300 + i}", ts=ts, input="vi", sel=sel,
+            sel_idx=sel_idx, top=top, sample_every=1, llm_skip="noctx", **kw)
+
+    def contamination(self, rows):
+        db, _ = self.load_raw(rows)
+        analyze.mark_retypes(db)
+        return analyze.userdict_contamination(db)
+
+    def test_a_learned_head_the_user_reaches_past_is_counted(self):
+        # The live case: 知 committed, retyped to 只 18 s later -- and 知 then
+        # stays Rime's own head.
+        r = self.contamination([
+            self.promo(1, "2026-12-15T17:52:00+0800", "知", 0),
+            self.later(2, "2026-12-15T17:52:18+0800", ["知", "只"], "只", 1),
+            self.later(3, "2026-12-15T18:30:00+0800", ["知", "只"], "只", 1),
+        ])
+        self.assertEqual((r["committed"], r["committed_retyped"]), (1, 1))
+        self.assertEqual((r["followed"], r["misses_retyped"], r["misses_kept"]), (1, 2, 0))
+        self.assertEqual(r["pairs"][("vi", "知", "只")], 2)
+
+    def test_a_miss_after_a_kept_promotion_is_not_the_promotions_cost(self):
+        # The user wanted 知 then; they would have picked it by hand and the
+        # dictionary would have learned it anyway.
+        r = self.contamination([
+            self.promo(1, "2026-12-15T10:00:00+0800", "知", 0),
+            self.later(2, "2026-12-15T12:00:00+0800", ["知", "只"], "只", 1),
+        ])
+        self.assertEqual((r["misses_retyped"], r["misses_kept"], r["followed"]), (0, 1, 0))
+
+    def test_an_unchanged_head_is_not_contamination(self):
+        r = self.contamination([
+            self.promo(1, "2026-12-15T17:52:00+0800", "知", 0),
+            self.later(2, "2026-12-15T18:00:00+0800", ["只", "知"], "知", 1),
+        ])
+        self.assertEqual(r["misses_retyped"] + r["misses_kept"], 0)
+
+    def test_a_promotion_the_user_did_not_commit_teaches_nothing(self):
+        r = self.contamination([
+            self.promo(1, "2026-12-15T17:52:00+0800", "只", 1),
+            self.later(2, "2026-12-15T18:00:00+0800", ["知", "只"], "只", 1),
+        ])
+        self.assertEqual((r["committed"], r["misses_retyped"] + r["misses_kept"]), (0, 0))
+
+    def test_a_miss_after_the_window_or_a_second_promotion_is_not_counted(self):
+        r = self.contamination([
+            self.promo(1, "2026-12-01T10:00:00+0800", "知", 0),
+            self.later(2, "2026-12-09T10:00:00+0800", ["知", "只"], "只", 1),  # 8 days on
+            self.promo(3, "2026-12-10T10:00:00+0800", "只", 1),  # promoted again: not learned
+        ])
+        self.assertEqual(r["misses_retyped"] + r["misses_kept"], 0)
+
+    def test_the_head_being_restored_ends_the_attribution(self):
+        r = self.contamination([
+            self.promo(1, "2026-12-15T10:00:00+0800", "知", 0),
+            self.later(2, "2026-12-15T10:05:00+0800", ["只", "知"], "只", 0),  # back to 只
+            self.later(3, "2026-12-15T10:10:00+0800", ["知", "只"], "只", 1),
+        ])
+        self.assertEqual(r["misses_retyped"] + r["misses_kept"], 0)
+
+
 class ConfusionRegressionCases(unittest.TestCase):
     def test_all_paths_and_reverse_pairs_are_kept_without_counting_sampled_hits(self):
         db = load_all([

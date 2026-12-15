@@ -429,6 +429,20 @@ TEST(SerializeJsonl, CarriesThePriorOnlyWhenItWasApplied) {
   EXPECT_EQ(j["llm"]["prior_changed"], true);
 }
 
+TEST(SerializeJsonl, CarriesThePriorVetoOnlyWhenItWasApplied) {
+  Event e = MinimalEvent();
+  LlmRecord llm;
+  llm.skip = "margin";
+  llm.prior_vetoed = true;
+  e.llm = llm;
+  auto j = nlohmann::json::parse(SerializeJsonl(e));
+  EXPECT_FALSE(j["llm"].contains("prior_vetoed"));
+
+  e.llm->prior_applied = true;
+  j = nlohmann::json::parse(SerializeJsonl(e));
+  EXPECT_EQ(j["llm"]["prior_vetoed"], true);
+}
+
 TEST(SerializeJsonl, CarriesWhatThePriorBlockedOnlyWhenItWasApplied) {
   Event e = MinimalEvent();
   LlmRecord llm;

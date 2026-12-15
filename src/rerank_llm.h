@@ -44,6 +44,15 @@ struct LlmRerankOptions {
   float word_head_weight = 0.0f;
   // Relative to the Rime user directory, resolved like the model path.
   std::string word_head_table = "private/wordhead.txt";
+  // v11: whether the prior may CREATE a promotion -- promote a challenger in
+  // a window where the same call with no prior promotes nothing. False vetoes
+  // that case; blocking a promotion, or redirecting one to a different
+  // challenger, is unaffected. Measured 2026-10-09 -> 12-15 on one machine:
+  // promotions the prior created out of nothing were accepted 24 times and
+  // rejected 53 (retype-corrected), against 301 right / 52 wrong for the ones
+  // it blocked. Redirected promotions were kept: the prior's pick was taken 37
+  // times against 11 for the no-prior pick.
+  bool word_head_create = false;
 };
 
 namespace llm_rerank {
@@ -183,6 +192,12 @@ struct Decision {
   // the post-prior pick, so when the prior BLOCKS a promotion this is the
   // only record of the challenger it blocked.
   int promote_index_noprior = -1;
+  // v11. The prior would have created a promotion the no-prior decision does
+  // not make, and `word_head_create` is false, so nothing was promoted.
+  // `best_index` still names the vetoed challenger and `margin` is the
+  // post-prior margin, which cleared the threshold -- this flag is what says
+  // why a margin above the threshold promoted nothing.
+  bool prior_vetoed = false;
 };
 
 // Every codepoint is a Han ideograph. Deliberately strict: the raw-input
@@ -274,6 +289,11 @@ inline Decision Decide(const std::vector<std::string>& candidates,
   }
   const Decision base = detail::DecideImpl(candidates, raw_logprobs, n_tokens, {}, options);
   d.prior_delta = d.margin - base.margin;
+  if (!options.word_head_create && base.promote_index < 0 && d.promote_index >= 0) {
+    d.promote_index = -1;
+    d.skip = SkipReason::kMargin;
+    d.prior_vetoed = true;
+  }
   d.prior_changed_verdict = base.promote_index != d.promote_index;
   d.promote_index_noprior = base.promote_index;
   return d;

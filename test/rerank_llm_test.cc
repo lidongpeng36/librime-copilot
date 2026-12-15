@@ -297,6 +297,71 @@ TEST(DecideWithPriors, APriorThatBlocksAPromotionIsFlaggedAndDated) {
   EXPECT_EQ(d.promote_index_noprior, 1);
 }
 
+// 可 -> 课, the measured worst created pair. The model alone keeps 可 (margin
+// 0.5 < 1); the prior penalises 可 as a word head and lifts the margin over the
+// threshold. Measured 2026-10-09 -> 12-15: promotions the prior created out of
+// nothing were accepted 24 times and rejected 53. So by default the prior may
+// only block or redirect a promotion, never create one.
+TEST(DecideWithPriors, APriorMayNotCreateAPromotionByDefault) {
+  LlmRerankOptions o = Opts();
+  o.margin = 1.0f;
+  std::vector<std::string> cands{"可", "课"};
+  std::vector<float> lp{-2.0f, -1.5f};  // unprimed margin 0.5 -> declined
+  std::vector<int> nt{1, 1};
+  std::vector<float> priors{-1.2f, -0.05f};  // primed margin 1.65 -> would promote
+  auto d = Decide(cands, lp, nt, priors, o);
+  EXPECT_EQ(d.promote_index, -1);
+  EXPECT_EQ(d.skip, SkipReason::kMargin);
+  EXPECT_TRUE(d.prior_vetoed);
+  // The vetoed challenger is still named, so telemetry can score the veto.
+  EXPECT_EQ(d.best_index, 1);
+  // The verdict is the no-prior one, so the prior changed nothing.
+  EXPECT_FALSE(d.prior_changed_verdict);
+  EXPECT_EQ(d.promote_index_noprior, -1);
+}
+
+TEST(DecideWithPriors, WordHeadCreateRestoresTheV10Decision) {
+  LlmRerankOptions o = Opts();
+  o.margin = 1.0f;
+  o.word_head_create = true;
+  std::vector<std::string> cands{"可", "课"};
+  std::vector<float> lp{-2.0f, -1.5f};
+  std::vector<int> nt{1, 1};
+  std::vector<float> priors{-1.2f, -0.05f};
+  auto d = Decide(cands, lp, nt, priors, o);
+  EXPECT_EQ(d.promote_index, 1);
+  EXPECT_FALSE(d.prior_vetoed);
+  EXPECT_TRUE(d.prior_changed_verdict);
+}
+
+// Redirecting is kept: when the model alone promotes 乙, and the prior moves the
+// pick to 丙, the prior's pick wins (37 accepted against 11 for the no-prior
+// pick, same window).
+TEST(DecideWithPriors, APriorMayStillRedirectAPromotion) {
+  LlmRerankOptions o = Opts();
+  o.margin = 1.0f;
+  std::vector<std::string> cands{"甲", "乙", "丙"};
+  std::vector<float> lp{-4.0f, -1.0f, -1.5f};
+  std::vector<int> nt{1, 1, 1};
+  std::vector<float> priors{0.0f, -2.0f, 0.0f};
+  auto d = Decide(cands, lp, nt, priors, o);
+  EXPECT_EQ(d.promote_index, 2);
+  EXPECT_EQ(d.promote_index_noprior, 1);
+  EXPECT_FALSE(d.prior_vetoed);
+  EXPECT_TRUE(d.prior_changed_verdict);
+}
+
+TEST(DecideWithPriors, NoPriorsNeverVetoes) {
+  LlmRerankOptions o = Opts();
+  o.margin = 1.0f;
+  std::vector<std::string> cands{"先", "现"};
+  std::vector<float> lp{-3.0f, -1.0f};
+  std::vector<int> nt{1, 1};
+  auto d = Decide(cands, lp, nt, std::vector<float>{}, o);
+  EXPECT_EQ(d.promote_index, 1);
+  EXPECT_FALSE(d.prior_vetoed);
+}
+
 TEST(DecideWithPriors, WithoutPriorsTheNoPriorPromotionIsUnset) {
   LlmRerankOptions o = Opts();
   o.margin = 1.0f;

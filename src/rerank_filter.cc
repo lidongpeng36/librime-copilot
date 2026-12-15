@@ -229,6 +229,7 @@ bool RerankTranslation::Replenish() {
     trace.llm.prior_applied = !priors.empty();
     trace.llm.prior_delta = decision.prior_delta;
     trace.llm.prior_changed = decision.prior_changed_verdict;
+    trace.llm.prior_vetoed = decision.prior_vetoed;
     if (decision.promote_index_noprior >= 0) {
       trace.llm.best_noprior = to_score[static_cast<size_t>(decision.promote_index_noprior)];
     }
@@ -711,6 +712,7 @@ RerankOptions ReadRerankOptions(Config* config) {
     config->GetDouble("copilot/rerank/llm/word_head/weight", &word_head_double);
     options.llm.word_head_weight = static_cast<float>(word_head_double);
     config->GetString("copilot/rerank/llm/word_head/table", &options.llm.word_head_table);
+    config->GetBool("copilot/rerank/llm/word_head/create", &options.llm.word_head_create);
   }
   options.window = std::clamp(options.window, 1, 200);
   options.max_rank = std::clamp(options.max_rank, 1, 100000);

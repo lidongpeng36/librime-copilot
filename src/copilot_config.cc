@@ -92,6 +92,7 @@ nlohmann::json TelemetryConfig(Config* config, int fetch_chars) {
           {"margin", r.llm.margin},
           {"length_exponent", r.llm.length_exponent},
           {"word_head_weight", r.llm.word_head_weight},
+          {"word_head_create", r.llm.word_head_create},
           {"n_gpu_layers", scorer.n_gpu_layers},
           {"n_threads", scorer.n_threads},
           {"backend", "llama"},

@@ -15,6 +15,7 @@ command for the merged directory, which is the shared sync dir named in
 """
 
 import argparse
+from collections import Counter
 from datetime import datetime
 import json
 import os
@@ -89,9 +90,13 @@ CREATE TABLE ev (
   -- v10. NULL on any earlier line and on a v10 line whose window the prior
   -- was not applied to (the gate failed or the weight is 0).
   llm_prior_delta REAL, llm_prior_changed INT,
-  llm_best_noprior TEXT  -- what the no-prior decision would have promoted;
+  llm_best_noprior TEXT, -- what the no-prior decision would have promoted;
                          -- '' when nothing. `llm_best` is the post-prior pick,
                          -- so this is the only record of what the prior blocked
+  -- v11. 1 when the prior would have CREATED a promotion (the no-prior call
+  -- promoted nothing) and rerank/llm/word_head/create vetoed it; `llm_best`
+  -- names the vetoed challenger. NULL wherever llm_prior_changed is.
+  llm_prior_vetoed INT
 );
 
 -- One row per `type":"stats"` line (telemetry_event.h:StatsLine). Disjoint
@@ -198,7 +203,7 @@ CREATE TABLE recorder (
 # backends currently re-decode the whole context on every warm, and whether
 # that is worth fixing depends entirely on how often the new context merely
 # extends the old one. A classification and a count, never the context itself.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # Below this many samples a percentage is noise, and the first percentage this
 # report prints becomes the baseline every later change is quoted against. The
@@ -255,7 +260,8 @@ def _validate_event(e):
         raise ValueError("invalid sampling denominator")
     full = (e["sel_idx"] != 0 or bool((e.get("rr") or {}).get("text"))
             or (e.get("llm") or {}).get("skip") == "none"
-            or bool((e.get("llm") or {}).get("prior_changed")))
+            or bool((e.get("llm") or {}).get("prior_changed"))
+            or bool((e.get("llm") or {}).get("prior_vetoed")))
     if full and e["sample_every"] != 1:
         raise ValueError("census event marked sampled")
     if e.get("context_gate") not in (None, "clear", "empty", "non_han", "unavailable"):
@@ -380,7 +386,7 @@ def mark_retypes(db, window_s=RETYPE_WINDOW_S):
     # COALESCE: llm_prior_changed is NULL on every pre-v10 row.
     rows = db.execute(
         "SELECT rowid, machine, ts, input, sel, llm_promoted, llm_incumbent,"
-        " COALESCE(llm_prior_changed, 0) FROM ev "
+        " COALESCE(llm_prior_changed, 0) OR COALESCE(llm_prior_vetoed, 0) FROM ev "
         "WHERE ts IS NOT NULL ORDER BY machine, ts").fetchall()
 
     def when(ts):
@@ -463,11 +469,17 @@ def wordhead_prior_split(db):
                Accepted or rejected, on llm_verdict -- which mark_retypes has
                already corrected for delete-and-retype. Rows whose promoted
                head a later filter altered are excluded, as in rate_table.
+      vetoed   (v11) the prior would have created a promotion of `llm_best`
+               and rerank/llm/word_head/create refused it. Kept head = veto
+               right, took `llm_best` = veto wrong (also when the kept head
+               was retyped to it), anything else = other. This is the
+               prospective check on the decision that made `create` false.
     """
     cols = [r[1] for r in db.execute("PRAGMA table_info(ev)")]
     retyped_to = "prior_retyped_to" if "prior_retyped_to" in cols else "NULL"
     r = {"blocked_right": 0, "blocked_wrong": 0, "blocked_other": 0,
-         "created_accepted": 0, "created_rejected": 0}
+         "created_accepted": 0, "created_rejected": 0,
+         "vetoed_right": 0, "vetoed_wrong": 0, "vetoed_other": 0}
     for sel, incumbent, noprior, target in db.execute(
             f"SELECT sel, llm_incumbent, llm_best_noprior, {retyped_to} FROM ev"
             " WHERE COALESCE(llm_prior_changed, 0) = 1 AND llm_promoted = 0"
@@ -484,6 +496,18 @@ def wordhead_prior_split(db):
             "SELECT llm_verdict FROM ev WHERE COALESCE(llm_prior_changed, 0) = 1"
             " AND llm_promoted = 1 AND llm_head_altered = 0"):
         r["created_accepted" if verdict == "accepted" else "created_rejected"] += 1
+    if "llm_prior_vetoed" in cols:
+        for sel, incumbent, vetoed, target in db.execute(
+                f"SELECT sel, llm_incumbent, llm_best, {retyped_to} FROM ev"
+                " WHERE COALESCE(llm_prior_vetoed, 0) = 1 AND llm_promoted = 0"):
+            if target is not None:
+                r["vetoed_wrong" if target == vetoed else "vetoed_other"] += 1
+            elif sel == incumbent:
+                r["vetoed_right"] += 1
+            elif sel == vetoed:
+                r["vetoed_wrong"] += 1
+            else:
+                r["vetoed_other"] += 1
     return r
 
 
@@ -503,6 +527,103 @@ def _print_wordhead_prior(db):
     print(f"    prior CREATED a promotion{created:>18}")
     print(f"      accepted{r['created_accepted']:>35}")
     print(f"      rejected (incl. delete-and-retype){r['created_rejected']:>7}")
+    vetoed = r["vetoed_right"] + r["vetoed_wrong"] + r["vetoed_other"]
+    if vetoed:
+        print(f"    prior VETOED a promotion it would have created (v11){vetoed:>5}")
+        print(f"      user kept the head (veto right){r['vetoed_right']:>10}")
+        print(f"      user took the vetoed pick (veto wrong){r['vetoed_wrong']:>3}")
+        print(f"      user took something else{r['vetoed_other']:>17}")
+
+
+# How long a committed promotion is held responsible for the head it leaves
+# behind. The user dictionary's recency (formula_d) decays over days, and the
+# question is "did this promotion move Rime's own order", which a week answers
+# without reaching back to unrelated history.
+CONTAMINATION_WINDOW_DAYS = 7
+
+
+def userdict_contamination(db, window_days=CONTAMINATION_WINDOW_DAYS):
+    """Misses caused by what a committed promotion taught the user dictionary.
+
+    A promotion of X over the head H on code c that the user COMMITTED (sel ==
+    X) is learned by Rime's user dictionary like any other commit. The next
+    time c comes up, X can be Rime's own head with no model involved. When the
+    user then reaches past X, that miss is a cost of the earlier promotion --
+    and it lands on an event with no promotion of its own, so no paired table
+    and no retype check can see it. Observed 2026-12-15: 知 promoted over 只
+    after 先, committed, and on the next attempt 只 was at position 2.
+
+    Attribution is deliberately narrow: same machine and code, within
+    `window_days`, the later head is exactly X, nothing promoted it, and the
+    user did not take it. A later event whose head is no longer X ends the
+    attribution (the order has moved on); a new promotion on the same code
+    replaces it.
+
+    Only misses after a RETYPED promotion are the promotion's cost
+    (`misses_retyped`). When the user kept X, they wanted it, and without the
+    promotion they would have selected it by hand and the dictionary would
+    have learned the same thing; a later miss there is context changing, not
+    contamination. `misses_kept` is reported so that distinction stays visible
+    rather than folded into one larger number. Call mark_retypes first.
+
+    Misses are recorded in full (sel_idx != 0), so both counts are census. The
+    hits a rate would need are sampled, which is why no rate is given.
+    """
+    cols = [c[1] for c in db.execute("PRAGMA table_info(ev)")]
+    retyped = "COALESCE(retyped, 0)" if "retyped" in cols else "0"
+    rows = db.execute(
+        f"SELECT machine, ts, input, sel, top0, llm_promoted, llm_text, {retyped}"
+        " FROM ev WHERE ts IS NOT NULL AND input IS NOT NULL ORDER BY machine, ts").fetchall()
+    pending = {}  # (machine, code) -> (X, t0, promotion index, retyped)
+    r = {"committed": 0, "committed_retyped": 0, "followed": 0, "misses_retyped": 0,
+         "misses_kept": 0, "pairs": Counter()}
+    followed = set()
+    for machine, ts, code, sel, top0, promoted, text, was_retyped in rows:
+        try:
+            t = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S%z")
+        except (ValueError, TypeError):
+            continue
+        key = (machine, code)
+        if promoted:
+            pending.pop(key, None)
+            if text and sel == text:
+                r["committed"] += 1
+                r["committed_retyped"] += 1 if was_retyped else 0
+                pending[key] = (text, t, r["committed"], bool(was_retyped))
+            continue
+        p = pending.get(key)
+        if p is None:
+            continue
+        learned, t0, idx, from_retype = p
+        if (t - t0).total_seconds() > window_days * 86400 or top0 != learned:
+            pending.pop(key)
+            continue
+        if sel != learned:
+            if from_retype:
+                r["misses_retyped"] += 1
+                r["pairs"][(code, learned, sel)] += 1
+                followed.add(idx)
+            else:
+                r["misses_kept"] += 1
+    r["followed"] = len(followed)
+    return r
+
+
+def _print_userdict_contamination(db, limit=10):
+    r = userdict_contamination(db)
+    print("\n  User-dictionary contamination: committed promotions whose text later")
+    print(f"  stood at the head on its own and was passed over (within {CONTAMINATION_WINDOW_DAYS} days):")
+    print(f"    promotions committed                    {r['committed']:>8}")
+    print(f"      of those, deleted and retyped         {r['committed_retyped']:>8}")
+    print(f"    misses after a RETYPED promotion        {r['misses_retyped']:>8}"
+          f"   from {r['followed']} promotion(s)  <- the promotion's cost")
+    print(f"    misses after a KEPT promotion           {r['misses_kept']:>8}"
+          "   (would have been learned anyway)")
+    for (code, learned, sel), n in r["pairs"].most_common(limit):
+        print(f"      {code:<10} {learned:<8} -> {sel:<8} {n:>4}")
+    print("  These misses carry no promotion of their own, so promotion_pairs and the")
+    print("  retype check cannot see them. Subtract the retyped count from the paired")
+    print("  net when weighing a threshold; the kept count is context, not harm.")
 
 
 def promotion_pairs(db):
@@ -768,12 +889,14 @@ def _load_event_line(db, e):
     # Decide()'s verdict was `margin` AND we know what it preferred. Without
     # `best` the two kinds are indistinguishable, which is the whole reason
     # the field was added -- so a v2 line gets None, not a guess.
-    if llm and llm_skip == "margin" and llm.get("prior_changed"):
+    if llm and llm_skip == "margin" and (llm.get("prior_changed") or llm.get("prior_vetoed")):
         # v10: without the word-head prior the model would have promoted
         # something, so this decline is the prior's, not the model's (best
         # usually equals incumbent here, which would read as `agreed` --
         # "the model is the limit" -- and point at a retrain) and not the
-        # threshold's either.
+        # threshold's either. v11: a veto is the prior's decline too -- the
+        # post-prior margin cleared the threshold and `best` differs from the
+        # head, which would otherwise read as `blocked`.
         decline_kind = "prior"
     elif llm and llm_skip == "margin" and llm_best is not None:
         if llm_best != llm.get("incumbent"):
@@ -794,7 +917,7 @@ def _load_event_line(db, e):
     engage_skip = e.get("llm_skip")
 
     db.execute(
-        "INSERT INTO ev VALUES (" + ",".join("?" for _ in range(47)) + ")",
+        "INSERT INTO ev VALUES (" + ",".join("?" for _ in range(48)) + ")",
         (
             e.get("ts"), e.get("machine"), e.get("schema"), e.get("src"),
             e.get("input"), e.get("ctx"), e.get("sel_idx"), e.get("sel"),
@@ -824,6 +947,8 @@ def _load_event_line(db, e):
             (None if (llm or {}).get("prior_changed") is None
              else int(bool(llm["prior_changed"]))),
             (llm or {}).get("best_noprior"),
+            (None if (llm or {}).get("prior_vetoed") is None
+             else int(bool(llm["prior_vetoed"]))),
         ),
     )
 
@@ -969,7 +1094,7 @@ DEFAULT_SAMPLE_OK = 20
 # or never triggered the prior.
 FULLY_RECORDED_SQL = (
     "((rr_text IS NOT NULL AND rr_text != '') OR llm_promoted = 1 OR sel_idx != 0"
-    " OR COALESCE(llm_prior_changed, 0) = 1)"
+    " OR COALESCE(llm_prior_changed, 0) = 1 OR COALESCE(llm_prior_vetoed, 0) = 1)"
 )
 
 
@@ -1225,6 +1350,7 @@ def main():
           " (counted as harm, and as rejections, below)")
     _print_promotion_pairs(db)
     _print_wordhead_prior(db)
+    _print_userdict_contamination(db)
     print(f"  {'events read':<44}{total:>8}")
     displaced = db.execute("SELECT COUNT(*) FROM ev WHERE head_displaced = 1").fetchone()[0]
     if altered:

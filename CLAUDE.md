@@ -1411,6 +1411,19 @@ behaviour and is left for real use — or a better instrument — to decide:
   promoted-from position, the [1, 2) band reads 39-52%. Promotions are census, so unlike `decline_split` both
   columns here are counted at the same rate.
 
+  **Re-checked 2026-12-15 with twice the prospective data, plus a cost the
+  table cannot see.** Since 10-09, on MacBookPro-M4Pro alone: `<1.5` 268 / 269,
+  net −1; `1.5-2` 194 / 158, net +36. A committed promotion also teaches the
+  user dictionary, and when the user retypes it, the wrong text can stay
+  Rime's own head on that code. The next miss carries no promotion, so neither
+  this table nor the retype check sees it. `userdict_contamination` in the
+  analyser counts those misses: 77 over the period, 46 of them below margin
+  2.0, which takes that band's net from +35 to about −11. Misses after a KEPT
+  promotion (76) are not counted against it, because the user would have
+  picked that text by hand and the dictionary would have learned it anyway.
+  Still a coin flip, so 1.0 stands, but subtract the contamination before
+  quoting a band's net again.
+
   **The shipped value stays 1.0.** Decided 2026-10-09: a retrospective net of
   -29 at p ~ 0.2 is not a reason to move a threshold, and this file's own rule
   is that a threshold change is confirmed prospectively.
@@ -1672,6 +1685,27 @@ Four things are load-bearing:
   sampled 1 in 20 against its fully-recorded failures.
 - **`llm.margin` on a v10 line carries the prior.** `margin - prior_delta` is
   the pre-v10 quantity.
+
+**The prior may block or redirect a promotion, never create one (v11,
+2026-12-15).** `copilot/rerank/llm/word_head/create` defaults to false. Over
+2026-10-09 -> 12-15 on MacBookPro-M4Pro, the prior BLOCKED 370 promotions
+(user kept the head 301, took the blocked pick 52) and CREATED 145 (accepted
+49, rejected 96, retype-corrected). The created ones split two ways:
+
+| created... | accepted | rejected |
+| --- | --- | --- |
+| out of nothing (the no-prior call promotes nothing) | 24 | 53 |
+| by redirecting (the no-prior call promotes a different challenger) | 25 | 43 |
+
+Only the first row is vetoed. In the second, the user took the prior's pick
+37 times against 11 for the no-prior pick, so redirecting beats the
+alternative even though it loses to the head. The worst pair was `ke`:
+可 -> 课, 21 times. 可 is a heavy word head (可以, 可能) that the user also types
+on its own. A veto leaves `best` naming the challenger and the post-prior
+`margin` above the threshold, so `llm.prior_vetoed` is what says why nothing
+moved. It is census, and `analyze_telemetry.py`'s word-head section scores it
+(`vetoed_right` / `vetoed_wrong`). That is the prospective check on this
+decision.
 
 It does not touch the ~60% of remaining harm that is word-vs-word (`部署` →
 `不熟`/`不是`, `哪些` → `那些`): that is the model not knowing the user's

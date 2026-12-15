@@ -93,7 +93,13 @@ namespace telemetry {
 // with any earlier line. A segment the prior changed is census (sample_every
 // 1), so v10 promotion and decline counts are not comparable with v9 ones
 // without that in mind.
-inline constexpr int kSchemaVersion = 10;
+//
+// v11 adds `prior_vetoed` beside `prior_changed` (present only when the prior
+// was applied): the prior would have created a promotion out of nothing and
+// `rerank/llm/word_head/create` is false, so none was made. `best` names the
+// vetoed challenger. Census, like `prior_changed`. A v11 line with
+// `prior_vetoed` false behaves exactly as a v10 line.
+inline constexpr int kSchemaVersion = 11;
 
 struct RecordMetadata {
   std::string record_id;
@@ -180,6 +186,7 @@ struct LlmRecord {
   bool prior_applied = false;
   float prior_delta = 0.0f;    // Decision::prior_delta: margin - prior_delta is
                                // the pre-v10 margin
+  bool prior_vetoed = false;   // v11: Decision::prior_vetoed; census too
   bool prior_changed = false;  // the prior changed the verdict, either way;
                                // telemetry_commit.cc keeps these in full
   std::string best_noprior;    // the text the no-prior decision would have
@@ -427,6 +434,7 @@ inline std::string SerializeJsonl(const Event& e) {
     if (e.llm->prior_applied) {
       l["prior_delta"] = RoundFloat(e.llm->prior_delta);
       l["prior_changed"] = e.llm->prior_changed;
+      l["prior_vetoed"] = e.llm->prior_vetoed;
       l["best_noprior"] = e.llm->best_noprior;
     }
     if (!e.llm->cand_w.empty()) {

@@ -519,8 +519,8 @@ TEST(BuildCommitEvents, SamplesPlainSuccessesAtTheConfiguredRate) {
     ctx.set_input("ni");
     ctx.composition().Reset("ni");
     ctx.composition().push_back(MakeSegment(0, 2, {"你", "尼"}, 0));
-    kept += BuildCommitEvents(&ctx, nullptr, o, "M1", "flypy", "2026-08-20T10:00:00+0800",
-                              nullptr, true, &ok_seen)
+    kept += BuildCommitEvents(&ctx, nullptr, o, "M1", "flypy", "2026-08-20T10:00:00+0800", nullptr,
+                              true, &ok_seen)
                 .size();
   }
   EXPECT_EQ(ok_seen, 4);
@@ -534,8 +534,8 @@ TEST(BuildCommitEvents, RecordsNoPlainSuccessWithoutACounter) {
   ctx.set_input("ni");
   ctx.composition().Reset("ni");
   ctx.composition().push_back(MakeSegment(0, 2, {"你", "尼"}, 0));
-  EXPECT_TRUE(BuildCommitEvents(&ctx, nullptr, o, "M1", "flypy", "2026-08-20T10:00:00+0800")
-                  .empty());
+  EXPECT_TRUE(
+      BuildCommitEvents(&ctx, nullptr, o, "M1", "flypy", "2026-08-20T10:00:00+0800").empty());
 }
 
 TEST(BuildCommitEvents, ExactOutcomesAreIndependentOfSamplingAndTraceAvailability) {
@@ -617,4 +617,27 @@ TEST(BuildCommitEvents, APriorChangedSegmentIsCensusNeverSampled) {
   EXPECT_EQ(events[0].sample_every, 1);
   ASSERT_TRUE(events[0].llm.has_value());
   EXPECT_TRUE(events[0].llm->prior_changed);
+}
+
+// A veto looks like a plain success when the user keeps the head, exactly as a
+// prior-blocked promotion does, so it is census for the same reason.
+TEST(BuildCommitEvents, APriorVetoedSegmentIsCensusNeverSampled) {
+  Options o;
+  o.sample_ok = 20;
+  int64_t ok_seen = 1;
+  Context ctx;
+  ctx.set_input("ke");
+  ctx.composition().Reset("ke");
+  ctx.composition().push_back(MakeSegment(0, 2, {"可", "课"}, 0));
+  RerankTrace t = TraceForLlm("ke", 0, 2, "", 0, "margin");
+  t.llm.incumbent = "可";
+  t.llm.prior_applied = true;
+  t.llm.prior_vetoed = true;
+  auto store = StoreOf({t});
+  auto events = BuildCommitEvents(&ctx, &store, o, "M1", "flypy", "2026-12-15T10:00:00+0800",
+                                  nullptr, true, &ok_seen);
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0].sample_every, 1);
+  ASSERT_TRUE(events[0].llm.has_value());
+  EXPECT_TRUE(events[0].llm->prior_vetoed);
 }

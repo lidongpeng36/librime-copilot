@@ -180,6 +180,12 @@ TEST(WordHeadConfig, DefaultsToInertWithTheConventionalTablePath) {
   EXPECT_EQ(r.llm.word_head_table, "private/wordhead.txt");
 }
 
+TEST(WordHeadConfig, ThePriorMayNotCreatePromotionsByDefault) {
+  EXPECT_FALSE(ReadRerankOptions(nullptr).llm.word_head_create);
+  auto config = ConfigFrom("copilot: {rerank: {llm: {word_head: {weight: 1.0, create: true}}}}\n");
+  EXPECT_TRUE(ReadRerankOptions(config.get()).llm.word_head_create);
+}
+
 TEST(WordHeadConfig, ReadsTheNestedKeys) {
   auto config = ConfigFrom(R"(
 copilot:
